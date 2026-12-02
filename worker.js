@@ -34,6 +34,8 @@
  * obsah úložiště, hesla z něj nedostane.
  */
 
+import { EmailMessage } from "cloudflare:email";
+
 /* soubory administrace — bez přihlášení se nevydají */
 const ADMIN_CESTY = /^\/(admin(\.html)?$|admin\/|js\/admin|css\/admin)/i;
 
@@ -59,6 +61,12 @@ const MIN_ITERACE = 100000;  // minimální síla otisku, kterou přijmeme
 export default {
   async fetch(request, env) {
     const cesta = new URL(request.url).pathname;
+
+    // --- poptávkový formulář (veřejný) ---
+    if (cesta === "/api/poptavka") return await poptavka(request, env);
+    if (cesta === "/api/poptavka/nastaveni") {
+      return json({ turnstile: env.TURNSTILE_SITEKEY || null });
+    }
 
     // --- rozhraní administrace ---
     if (cesta.startsWith("/admin/api/")) return api(request, env, cesta);
@@ -121,7 +129,7 @@ export default {
 
 async function api(request, env, cesta) {
   const jenCteni = cesta === "/admin/api/ucty" || cesta === "/admin/api/stav-obsahu" ||
-                   cesta === "/admin/api/export";
+                   cesta === "/admin/api/export" || cesta === "/admin/api/poptavky";
   if (request.method !== "POST" && !jenCteni) {
     return json({ chyba: "Očekává se POST." }, 405);
   }
@@ -146,6 +154,7 @@ async function api(request, env, cesta) {
       case "/admin/api/stav-obsahu":return await stavObsahu(request, env);
       case "/admin/api/export":     return await exportObsahu(request, env);
       case "/admin/api/zkouska":    return await zkouskaPublikovani(request, env);
+      case "/admin/api/poptavky":   return await seznamPoptavek(request, env);
       default: return json({ chyba: "Neznámý požadavek." }, 404);
     }
   } catch (e) {
@@ -1116,4 +1125,151 @@ function robotsTxt(request, env) {
     text,
     { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } }
   );
+}
+
+
+/* ============================================================
+   Poptávkový formulář (stránka Pro školy)
+   ------------------------------------------------------------
+   Poptávka se uloží do KV (vidí se v administraci, záložka
+   Poptávky) a pošle e-mailem na pevnou adresu. Ochrana proti
+   robotům má několik vrstev:
+     1) Cloudflare Turnstile — když je nastavené (TURNSTILE_SITEKEY
+        ve wrangler.jsonc, TURNSTILE_SECRET jako Secret),
+     2) skryté pole „web“, které člověk nevidí a robot vyplní,
+     3) odeslání dřív než 3 s po načtení stránky = robot,
+     4) z jedné IP adresy nejvýš 3 poptávky za hodinu,
+     5) celkově nejvýš 50 poptávek za den.
+   Adresát je napevno (binding POSTA ve wrangler.jsonc), formulář
+   ho změnit nemůže a odesílateli se nic automaticky neposílá.
+   ============================================================ */
+
+const POPTAVKA_LIMIT_IP_HODINA = 3;
+const POPTAVKA_LIMIT_DEN = 50;
+const PREFIX_POPTAVKY = "poptavka:";
+
+async function poptavka(request, env) {
+  if (request.method !== "POST") return json({ chyba: "Očekává se POST." }, 405);
+  if (!env.ADMIN_KV) return json({ chyba: "Formulář teď nejde odeslat." }, 503);
+
+  let t = {};
+  try { t = await request.json(); } catch (e) { return json({ chyba: "Neplatná data." }, 400); }
+
+  const pole = (k, max) => String(t[k] == null ? "" : t[k]).trim().slice(0, max);
+  const p = {
+    jmeno: pole("jmeno", 120), skola: pole("skola", 200), email: pole("email", 160),
+    telefon: pole("telefon", 40), zprava: pole("zprava", 3000),
+  };
+
+  // 2) a 3) — robotovi tváří úspěch, ať nezkouší dál; nic se neuloží ani neodešle
+  const odeslanoZa = Number(t.za) || 0;   // ms od načtení stránky
+  if (pole("web", 200) || odeslanoZa < 3000) return json({ ok: true });
+
+  const chyby = [];
+  if (p.jmeno.length < 3) chyby.push("Vyplňte jméno a příjmení.");
+  if (p.skola.length < 3) chyby.push("Vyplňte název školy.");
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(p.email)) chyby.push("Zkontrolujte e-mail.");
+  if (p.telefon && !/^[+\d][\d\s()/-]{5,}$/.test(p.telefon)) chyby.push("Zkontrolujte telefon.");
+  if (chyby.length) return json({ chyba: chyby.join(" ") }, 400);
+
+  // 1) Turnstile
+  const ip = request.headers.get("CF-Connecting-IP") || "neznama";
+  if (env.TURNSTILE_SECRET) {
+    const form = new FormData();
+    form.append("secret", env.TURNSTILE_SECRET);
+    form.append("response", String(t.turnstile || ""));
+    form.append("remoteip", ip);
+    const r = await fetch("https://challenges.cloudflare.com/turnstile/v0/siteverify", { method: "POST", body: form });
+    const v = await r.json().catch(() => ({}));
+    if (!v.success) return json({ chyba: "Ověření, že nejste robot, se nepovedlo. Zkuste to prosím znovu." }, 403);
+  }
+
+  // 4) a 5) limity — počítadla v KV s automatickým vypršením
+  const ted = new Date();
+  const hodina = ted.toISOString().slice(0, 13);
+  const den = ted.toISOString().slice(0, 10);
+  const klicIp = "limit:poptavka:ip:" + (await sha256hex(ip)).slice(0, 16) + ":" + hodina;
+  const klicDen = "limit:poptavka:den:" + den;
+  const [nIp, nDen] = await Promise.all([env.ADMIN_KV.get(klicIp), env.ADMIN_KV.get(klicDen)]);
+  if (Number(nIp || 0) >= POPTAVKA_LIMIT_IP_HODINA || Number(nDen || 0) >= POPTAVKA_LIMIT_DEN) {
+    return json({ chyba: "Poptávek je teď příliš mnoho. Napište nám prosím přímo e-mailem." }, 429);
+  }
+  await Promise.all([
+    env.ADMIN_KV.put(klicIp, String(Number(nIp || 0) + 1), { expirationTtl: 3700 }),
+    env.ADMIN_KV.put(klicDen, String(Number(nDen || 0) + 1), { expirationTtl: 90000 }),
+  ]);
+
+  // uložit (záloha, kdyby se e-mail ztratil) — poptávky se samy smažou po 2 letech
+  const zaznam = Object.assign({ prijato: ted.toISOString() }, p);
+  const klic = PREFIX_POPTAVKY + ted.toISOString() + ":" + crypto.randomUUID().slice(0, 8);
+  await env.ADMIN_KV.put(klic, JSON.stringify(zaznam), { expirationTtl: 60 * 60 * 24 * 730 });
+
+  // e-mail na pevnou adresu
+  let odeslano = false;
+  if (env.POSTA && env.POSTA_ODESILATEL && env.POSTA_ADRESAT) {
+    try {
+      await env.POSTA.send(new EmailMessage(env.POSTA_ODESILATEL, env.POSTA_ADRESAT, emailPoptavky(env, p, ted)));
+      odeslano = true;
+    } catch (e) {
+      console.log("Poptávku se nepodařilo odeslat e-mailem: " + popisChyby(e));
+    }
+  }
+  return json({ ok: true, ulozeno: true, odeslano });
+}
+
+/* jednoduchý e-mail (text/plain, UTF-8) bez knihoven */
+function emailPoptavky(env, p, ted) {
+  const b64 = (s) => {
+    const bajty = new TextEncoder().encode(s);
+    let bin = "";
+    for (let i = 0; i < bajty.length; i++) bin += String.fromCharCode(bajty[i]);
+    return btoa(bin);
+  };
+  const hlavicka = (s) => "=?UTF-8?B?" + b64(s) + "?=";
+  const bezZalomeni = (s) => String(s).replace(/[\r\n]+/g, " ");
+  const text = [
+    "Nová poptávka z webu Středoškolská lupa",
+    "",
+    "Jméno:   " + p.jmeno,
+    "Škola:   " + p.skola,
+    "E-mail:  " + p.email,
+    "Telefon: " + (p.telefon || "—"),
+    "",
+    "Zpráva:",
+    p.zprava || "—",
+    "",
+    "Přijato: " + ted.toLocaleString("cs-CZ", { timeZone: "Europe/Prague" }),
+    "Na e-mail odpovězte rovnou — odpověď půjde tazateli.",
+  ].join("\r\n");
+  const telo = b64(text).replace(/.{76}/g, "$&\r\n");
+  return [
+    "From: " + hlavicka("Středoškolská lupa – web") + " <" + env.POSTA_ODESILATEL + ">",
+    "To: <" + env.POSTA_ADRESAT + ">",
+    "Reply-To: " + hlavicka(bezZalomeni(p.jmeno)) + " <" + bezZalomeni(p.email) + ">",
+    "Subject: " + hlavicka("Poptávka: " + bezZalomeni(p.skola)),
+    "Date: " + ted.toUTCString(),
+    "Message-ID: <" + crypto.randomUUID() + "@" + env.POSTA_ODESILATEL.split("@")[1] + ">",
+    "MIME-Version: 1.0",
+    "Content-Type: text/plain; charset=UTF-8",
+    "Content-Transfer-Encoding: base64",
+    "",
+    telo,
+  ].join("\r\n");
+}
+
+/* administrace: seznam poptávek (nejnovější nahoře) */
+async function seznamPoptavek(request, env) {
+  const relace = await overRelaci(request, env);
+  if (!relace) return json({ chyba: "Nejste přihlášeni." }, 401);
+  const klice = [];
+  let kurzor;
+  do {
+    const r = await env.ADMIN_KV.list({ prefix: PREFIX_POPTAVKY, cursor: kurzor });
+    klice.push(...r.keys.map((k) => k.name));
+    kurzor = r.list_complete ? null : r.cursor;
+  } while (kurzor && klice.length < 1000);
+  klice.sort().reverse();
+  const vyber = klice.slice(0, 200);
+  const polozky = (await Promise.all(vyber.map((k) => env.ADMIN_KV.get(k, "json")))).filter(Boolean);
+  return json({ ok: true, celkem: klice.length, poptavky: polozky });
 }

@@ -167,9 +167,16 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
           <label for="f-zprava">Co od videa a podcastu čekáte?</label>
           <textarea id="f-zprava" name="zprava" placeholder="Napište nám, co vás zajímá — termíny, průběh, cokoliv."></textarea>
         </div>
-        <div class="full">
-          <button type="submit" class="btn">Odeslat poptávku</button>
+        <!-- past na roboty: člověk pole nevidí, robot ho vyplní -->
+        <div class="field-past" aria-hidden="true">
+          <label for="f-web">Web (nevyplňujte)</label>
+          <input type="text" id="f-web" name="web" tabindex="-1" autocomplete="off">
         </div>
+        <div class="full" id="poptavka-overeni"></div>
+        <div class="full">
+          <button type="submit" class="btn" id="poptavka-odeslat">Odeslat poptávku</button>
+        </div>
+        <p class="form-note full">Údaje použijeme jen k odpovědi na vaši poptávku.</p>
         <p class="form-note full" id="poptavka-pozn" hidden></p>
       </form>
     </div>
