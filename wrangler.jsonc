@@ -28,6 +28,11 @@
     }
   ],
 
+  // adresa webu pro vyhledávače a sdílení (kanonické odkazy, sitemap)
+  "vars": {
+    "WEB_ADRESA": "https://stredoskolska-lupa.cz"
+  },
+
   "observability": {
     "enabled": true
   }

@@ -98,8 +98,20 @@ export default {
       if (zUloziste) return zUloziste;
     }
 
+    // --- vyhledávače: mapa webu a robots.txt generujeme z obsahu ---
+    if (cesta === "/sitemap.xml") return await mapaWebu(request, env);
+    if (cesta === "/robots.txt") return robotsTxt(request, env);
+
     // --- všechno ostatní je běžný veřejný web ---
-    return env.ASSETS.fetch(request);
+    const odpoved = await env.ASSETS.fetch(request);
+    const typ = odpoved.headers.get("Content-Type") || "";
+    if (request.method !== "GET" || !typ.includes("text/html")) return odpoved;
+    // HTML doplníme o údaje pro Google a sdílení (titulek, popis, obrázek, kanonická adresa)
+    try {
+      return await doplnMetadata(request, env, odpoved, cesta);
+    } catch (e) {
+      return odpoved;   // když se cokoli pokazí, web běží dál bez doplněných údajů
+    }
   },
 };
 
@@ -864,4 +876,244 @@ height="0" width="0" style="display:none;visibility:hidden"></iframe></noscript>
 </script>
 </body>
 </html>`;
+}
+
+
+/* ============================================================
+   Vyhledávače a sdílení (Google, Facebook)
+   ------------------------------------------------------------
+   Stránky webu se skládají až v prohlížeči z js/data.js. Aby
+   Google i náhled odkazu na Facebooku viděly konkrétní školu
+   nebo článek, doplní worker do HTML titulek, popis, obrázek
+   a kanonickou adresu rovnou na serveru. Totéž platí pro
+   mapu webu (/sitemap.xml) se všemi školami a články.
+   ============================================================ */
+
+const NAZEV_WEBU = "Středoškolská lupa";
+
+/* adresa, pod kterou má web vystupovat ve vyhledávačích (proměnná WEB_ADRESA
+   ve wrangler.jsonc); na zkušebních adresách …workers.dev se pak nic neindexuje */
+const adresaWebu = (request, env) => (env.WEB_ADRESA || new URL(request.url).origin).replace(/\/$/, "");
+const jeZkusebni = (request, env) =>
+  !!env.WEB_ADRESA && new URL(request.url).origin !== env.WEB_ADRESA.replace(/\/$/, "");
+
+/* data.js je JavaScript, ne JSON — tenhle malý čtečka zvládne to,
+   co do něj zapisuje administrace (klíče bez uvozovek, čárky na konci,
+   komentáře). Žádné eval: na Cloudflare ani není dovolené. */
+function prectiLiteral(text, od) {
+  let i = od;
+  const bily = () => {
+    for (;;) {
+      while (i < text.length && /\s/.test(text[i])) i++;
+      if (text.startsWith("//", i)) { while (i < text.length && text[i] !== "\n") i++; continue; }
+      if (text.startsWith("/*", i)) { const k = text.indexOf("*/", i + 2); i = k < 0 ? text.length : k + 2; continue; }
+      return;
+    }
+  };
+  const retezec = () => {
+    const uvozovka = text[i];
+    let j = i + 1, vysledek = "";
+    while (j < text.length && text[j] !== uvozovka) {
+      if (text[j] === "\\") {
+        const z = text[j + 1];
+        if (z === "u") { vysledek += String.fromCharCode(parseInt(text.substr(j + 2, 4), 16)); j += 6; continue; }
+        vysledek += ({ n: "\n", t: "\t", r: "\r", b: "\b", f: "\f" })[z] || z;
+        j += 2; continue;
+      }
+      vysledek += text[j++];
+    }
+    i = j + 1;
+    return vysledek;
+  };
+  const hodnota = () => {
+    bily();
+    const z = text[i];
+    if (z === "{") {
+      i++; const o = {};
+      for (;;) {
+        bily();
+        if (text[i] === "}") { i++; return o; }
+        let klic;
+        if (text[i] === '"' || text[i] === "'") klic = retezec();
+        else { const m = /^[A-Za-z_$][\w$]*/.exec(text.slice(i, i + 200)); if (!m) throw new Error("klíč"); klic = m[0]; i += klic.length; }
+        bily(); if (text[i] !== ":") throw new Error("dvojtečka"); i++;
+        o[klic] = hodnota();
+        bily(); if (text[i] === ",") i++;
+      }
+    }
+    if (z === "[") {
+      i++; const a = [];
+      for (;;) {
+        bily();
+        if (text[i] === "]") { i++; return a; }
+        a.push(hodnota());
+        bily(); if (text[i] === ",") i++;
+      }
+    }
+    if (z === '"' || z === "'") return retezec();
+    const m = /^(-?\d+(\.\d+)?([eE][+-]?\d+)?|true|false|null)/.exec(text.slice(i, i + 40));
+    if (!m) throw new Error("hodnota na pozici " + i);
+    i += m[0].length;
+    return m[0] === "true" ? true : m[0] === "false" ? false : m[0] === "null" ? null : Number(m[0]);
+  };
+  return hodnota();
+}
+
+function konstanta(text, jmeno) {
+  const m = new RegExp("const\\s+" + jmeno + "\\s*=").exec(text);
+  return m ? prectiLiteral(text, m.index + m[0].length) : null;
+}
+
+/* obsah webu z KV (nebo výchozí z repozitáře) — rozparsovaný si pamatujeme podle otisku */
+let obsahCache = { otisk: null, data: null };
+async function obsahWebu(request, env) {
+  let text = null, otisk = null;
+  if (env.ADMIN_KV) {
+    const z = await env.ADMIN_KV.getWithMetadata(PREFIX_OBSAHU + SOUBOR_DAT, { type: "text" });
+    if (z && z.value) { text = z.value; otisk = (z.metadata && z.metadata.otisk) || null; }
+  }
+  if (!text) {
+    const r = await env.ASSETS.fetch(new Request(new URL("/" + SOUBOR_DAT, request.url)));
+    if (!r.ok) return null;
+    text = await r.text();
+  }
+  if (!otisk) otisk = hex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text))).slice(0, 32);
+  if (obsahCache.otisk === otisk) return obsahCache.data;
+  const data = {
+    skoly: konstanta(text, "SKOLY") || [],
+    clanky: konstanta(text, "CLANKY") || [],
+    kraje: konstanta(text, "KRAJE") || {},
+    typy: konstanta(text, "TYPY_SKOL") || {},
+  };
+  obsahCache = { otisk, data };
+  return data;
+}
+
+const escHtml = (s) => String(s == null ? "" : s)
+  .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const bezTagu = (s) => String(s || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+const zkrat = (s, n) => (s.length > n ? s.slice(0, n - 1).replace(/\s+\S*$/, "") + "…" : s);
+
+/* titulek, popis a obrázek konkrétní stránky — null = beze změny */
+function metadataStranky(cesta, url, obsah) {
+  const id = url.searchParams.get("id") || "";
+  if (/^\/skola(\.html)?$/.test(cesta)) {
+    const s = obsah && obsah.skoly.find((x) => x.id === id);
+    if (!s) return { nenalezeno: true };
+    const kraj = obsah.kraje[s.kraj] || s.kraj || "";
+    const typ = obsah.typy[s.typ] || s.typ || "";
+    const maVideo = !!s.epizoda || !!(s.reportaz && s.reportaz.youtube);
+    const popis = zkrat(
+      (maVideo
+        ? (s.epizoda ? "Poslechni si rozhovor s vedením školy" : "Podívej se na reportáž ze školy")
+        : "Profil školy") +
+      " — " + s.nazev + ", " + [s.mesto, kraj].filter(Boolean).join(", ") + ". " +
+      (bezTagu(s.popis) || (typ ? typ + ". Školu vede " + s.reditel + "." : "")), 200);
+    return {
+      titulek: s.nazev + (s.mesto && !s.nazev.includes(s.mesto) ? " (" + s.mesto + ")" : "") + " · " + NAZEV_WEBU,
+      popis,
+      obrazek: s.foto || null,
+      kanonicka: "/skola?id=" + encodeURIComponent(s.id),
+      noscript:
+        "<section class=\"sec sec--cream\"><div class=\"wrap\">" +
+          "<p class=\"eyebrow\">" + escHtml([kraj, typ, s.mesto].filter(Boolean).join(" · ")) + "</p>" +
+          "<h1 class=\"h-disp\">" + escHtml(s.nazev) + "</h1>" +
+          "<p>Školu vede " + escHtml(s.reditel) + "." + (s.adresa ? " Adresa: " + escHtml(s.adresa) + ", " + escHtml(s.mesto) + "." : "") + "</p>" +
+          (s.popis ? "<p>" + escHtml(bezTagu(s.popis)) + "</p>" : "") +
+          (s.web ? "<p><a href=\"" + escHtml(s.web) + "\">Web školy</a></p>" : "") +
+        "</div></section>",
+    };
+  }
+  if (/^\/clanek(\.html)?$/.test(cesta)) {
+    const c = obsah && obsah.clanky.find((x) => x.id === id);
+    if (!c) return { nenalezeno: true };
+    return {
+      titulek: c.titulek + " · " + NAZEV_WEBU,
+      popis: zkrat(bezTagu(c.perex) || bezTagu(c.obsah), 200),
+      obrazek: c.obrazek || null,
+      kanonicka: "/clanek?id=" + encodeURIComponent(c.id),
+      noscript:
+        "<section class=\"sec sec--cream\"><div class=\"wrap\">" +
+          "<h1 class=\"h-disp\">" + escHtml(c.titulek) + "</h1>" +
+          (c.perex ? "<p>" + escHtml(bezTagu(c.perex)) + "</p>" : "") +
+          "<div>" + escHtml(bezTagu(c.obsah)) + "</div>" +
+        "</div></section>",
+    };
+  }
+  return null;
+}
+
+async function doplnMetadata(request, env, odpoved, cesta) {
+  const url = new URL(request.url);
+  const zaklad = adresaWebu(request, env);
+  const absolutni = (u) => (u ? new URL(u, zaklad + "/").href : null);
+  const jeProfil = /^\/(skola|clanek)(\.html)?$/.test(cesta);
+  const m = jeProfil ? metadataStranky(cesta, url, await obsahWebu(request, env)) : null;
+  const kanonicka = m && m.kanonicka
+    ? zaklad + m.kanonicka
+    : zaklad + (cesta === "/" || cesta === "/index.html" ? "/" : cesta.replace(/\.html$/, ""));
+  const najdi = m && !m.nenalezeno;
+
+  const nastavObsah = (hodnota) => ({ element(el) { if (hodnota != null) el.setAttribute("content", hodnota); } });
+  let rw = new HTMLRewriter()
+    .on('meta[property="og:image"]', {
+      element(el) {
+        el.setAttribute("content", absolutni((najdi && m.obrazek) || el.getAttribute("content") || "assets/og.png"));
+      },
+    })
+    .on("head", {
+      element(el) {
+        el.append('<meta property="og:url" content="' + escHtml(kanonicka) + '">', { html: true });
+        el.append('<meta property="og:site_name" content="' + NAZEV_WEBU + '">', { html: true });
+        el.append('<meta name="twitter:card" content="summary_large_image">', { html: true });
+        if (!jeProfil || najdi) el.append('<link rel="canonical" href="' + escHtml(kanonicka) + '">', { html: true });
+      },
+    });
+
+  if (najdi) {
+    rw = rw
+      .on("title", { element(el) { el.setInnerContent(m.titulek); } })
+      .on('meta[name="description"]', nastavObsah(m.popis))
+      .on('meta[property="og:title"]', nastavObsah(m.titulek))
+      .on('meta[property="og:description"]', nastavObsah(m.popis))
+      // konkrétní škola nebo článek se indexovat má; prázdná šablona ne
+      .on('meta[name="robots"]', { element(el) { el.remove(); } })
+      .on("#detail noscript, #clanek noscript, main noscript", { element(el) { el.setInnerContent(m.noscript, { html: true }); } });
+  }
+  return rw.transform(odpoved);
+}
+
+async function mapaWebu(request, env) {
+  const zaklad = adresaWebu(request, env);
+  const obsah = await obsahWebu(request, env);
+  const polozky = [
+    ["/", null], ["/skoly", null], ["/blog", null], ["/o-projektu", null], ["/pro-skoly", null],
+  ];
+  for (const s of (obsah ? obsah.skoly : [])) {
+    const a = s.epizoda && s.epizoda.datum ? s.epizoda.datum : "";
+    const b = s.reportaz && s.reportaz.datum ? s.reportaz.datum : "";
+    polozky.push(["/skola?id=" + encodeURIComponent(s.id), (a > b ? a : b) || null]);
+  }
+  for (const c of (obsah ? obsah.clanky : [])) polozky.push(["/clanek?id=" + encodeURIComponent(c.id), c.datum || null]);
+  const xml =
+    '<?xml version="1.0" encoding="UTF-8"?>\n' +
+    '<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n' +
+    polozky.map(([u, d]) =>
+      "  <url><loc>" + escHtml(zaklad + u) + "</loc>" +
+      (d && /^\d{4}-\d{2}-\d{2}$/.test(d) ? "<lastmod>" + d + "</lastmod>" : "") + "</url>"
+    ).join("\n") +
+    "\n</urlset>\n";
+  return new Response(xml, {
+    headers: { "Content-Type": "application/xml; charset=utf-8", "Cache-Control": "public, max-age=3600" },
+  });
+}
+
+function robotsTxt(request, env) {
+  const text = jeZkusebni(request, env)
+    ? "User-agent: *\nDisallow: /\n"   // zkušební adresa se indexovat nemá
+    : "User-agent: *\nDisallow: /admin\n\nSitemap: " + adresaWebu(request, env) + "/sitemap.xml\n";
+  return new Response(
+    text,
+    { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "public, max-age=3600" } }
+  );
 }
