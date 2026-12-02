@@ -373,8 +373,10 @@ const CLANKY = ${jsVal(stav.clanky, "")};
   function nahledKartySkoly(s) {
     const ep = s.epizoda;
     const badge = ep
-      ? '<span class="badge-time">' + esc(ep.delka || "—") + "</span>"
-      : '<span class="badge-soon">Připravujeme</span>';
+      ? '<span class="badge-time">' + esc(ep.delka || ("Ep. " + ep.cislo)) + "</span>"
+      : s.reportaz && s.reportaz.youtube
+        ? '<span class="badge-rep">Reportáž</span>'
+        : s.pripravujeme === false ? "" : '<span class="badge-soon">Připravujeme</span>';
     const foto = s.foto
       ? '<img src="' + esc(s.foto) + '" alt="">'
       : '<span class="thumb-note">foto ředitele</span>';
@@ -417,7 +419,9 @@ const CLANKY = ${jsVal(stav.clanky, "")};
               ? '<span class="badge-time">Ep. ' + esc(String(ep.cislo)) + "</span>"
               : s.reportaz && s.reportaz.youtube
                 ? '<span class="badge-time">Reportáž</span>'
-                : '<span class="badge-soon">Nic natočeného</span>') +
+                : s.pripravujeme === false
+                  ? '<span class="badge-rep">Bez videa</span>'
+                  : '<span class="badge-soon">Připravujeme</span>') +
             '<span class="kr-sipka" aria-hidden="true">→</span>' +
           "</span>" +
         "</button>"
@@ -488,12 +492,17 @@ const CLANKY = ${jsVal(stav.clanky, "")};
         "<fieldset><legend>Reportáž ze školy</legend>" +
           '<div class="field full"><label for="f-reportaz">YouTube (odkaz nebo ID)</label>' +
             '<input id="f-reportaz" type="text" value="' + esc((s.reportaz && s.reportaz.youtube) || "") + '" placeholder="https://www.youtube.com/watch?v=…">' +
-            '<span class="napoveda">Videoreportáž ze školy — druhý přehrávač na profilu. Dokud je pole prázdné, na webu je „připravujeme".</span>' +
+            '<span class="napoveda">Videoreportáž ze školy — druhý přehrávač na profilu.</span>' +
           "</div>" +
           '<div class="field"><label for="f-rep-delka">Délka (mm:ss)</label>' +
             '<input id="f-rep-delka" type="text" value="' + esc((s.reportaz && s.reportaz.delka) || "") + '" placeholder="16:15"></div>' +
           '<div class="field"><label for="f-rep-datum">Datum vydání</label>' +
             '<input id="f-rep-datum" type="date" value="' + esc((s.reportaz && s.reportaz.datum) || "") + '"></div>' +
+        "</fieldset>" +
+        '<fieldset class="jeden-sloupec"><legend>Natáčení</legend>' +
+          '<label class="prepinac full"><input type="checkbox" id="f-pripravujeme"' + (s.pripravujeme === false ? "" : " checked") +
+            '> Natáčení se chystá — dokud škola nemá video, ukazovat na webu štítek „Připravujeme"</label>' +
+          '<span class="napoveda full">Bez zaškrtnutí je škola na webu jen s profilem, bez štítku a s nabídkou natáčení. Jakmile škola dostane epizodu nebo reportáž, na tomhle nezáleží.</span>' +
         "</fieldset>" +
         '<fieldset class="jeden-sloupec"><legend>Náhled karty</legend><div class="adm-nahled" id="nahled"></div></fieldset>' +
         '<div class="adm-akce">' +
@@ -514,6 +523,7 @@ const CLANKY = ${jsVal(stav.clanky, "")};
         id: s.id, nazev: v("#f-nazev"), mesto: v("#f-mesto"), adresa: v("#f-adresa"),
         kraj: $("#f-kraj").value, typ: $("#f-typ").value, reditel: v("#f-reditel"),
         web: v("#f-web"), foto: v("#f-foto") || null, popis: v("#f-popis"),
+        pripravujeme: $("#f-pripravujeme").checked,
         epizoda: maEp ? {
           cislo: parseInt($("#f-ep-cislo").value, 10) || dalsiCislo,
           nazev: v("#f-ep-nazev"), delka: v("#f-ep-delka"), datum: $("#f-ep-datum").value,

@@ -37,7 +37,13 @@
   // tečka na konec věty — ale ne za titul, který tečkou už končí (CSc., Ph.D.)
   const tecka = (s) => (/[.!?]$/.test(String(s).trim()) ? s : s + ".");
 
-  // štítek stavu školy: podcast > reportáž > teprve chystáme
+  // škola má na webu aspoň jedno video (podcast nebo reportáž)
+  const maObsah = (s) => !!s.epizoda || maReportaz(s);
+  // natáčení se chystá: škola bez videa, u které to administrace nevypnula
+  // (chybějící údaj = chystá se — tak se chovaly všechny dřívější školy)
+  const pripravujeme = (s) => !maObsah(s) && s.pripravujeme !== false;
+
+  // štítek stavu školy: podcast > reportáž > chystáme > (bez štítku)
   function stitekObsahu(s, dlouhy) {
     if (s.epizoda) {
       // bez délky ukážeme číslo dílu — pomlčka na kartě vypadá jako chyba
@@ -48,7 +54,7 @@
       return '<span class="badge-rep">Reportáž' +
         (s.reportaz.delka ? " " + esc(s.reportaz.delka) : "") + "</span>";
     }
-    return '<span class="badge-soon">Připravujeme</span>';
+    return pripravujeme(s) ? '<span class="badge-soon">Připravujeme</span>' : "";
   }
 
   // datum nejnovějšího videa školy (na řazení)
@@ -56,6 +62,14 @@
     const a = s.epizoda && s.epizoda.datum ? s.epizoda.datum : "";
     const b = maReportaz(s) && s.reportaz.datum ? s.reportaz.datum : "";
     return a > b ? a : b;
+  }
+
+  // pořadí v katalogu: školy s videem (nejnovější nahoře) > chystané > ostatní podle názvu
+  const skupinaPoradi = (s) => (maObsah(s) ? 0 : pripravujeme(s) ? 1 : 2);
+  function poradiSkol(a, b) {
+    return skupinaPoradi(a) - skupinaPoradi(b) ||
+      datumObsahu(b).localeCompare(datumObsahu(a)) ||
+      String(a.nazev).localeCompare(String(b.nazev), "cs");
   }
 
   /* ---------- Statistiky ---------- */
@@ -157,9 +171,10 @@
   function kartaSkoly(s) {
     const ep = s.epizoda;
     const badge = stitekObsahu(s);
+    const jenProfil = !maObsah(s) && !pripravujeme(s);
     const foto = s.foto
       ? '<img src="' + esc(s.foto) + '" alt="' + esc(s.nazev) + '" loading="lazy">'
-      : '<span class="thumb-note">foto ředitele</span>';
+      : '<span class="thumb-note">' + (jenProfil ? "profil školy" : "foto ředitele") + "</span>";
     const meta = ep
       ? esc(s.reditel) + " · Ep. " + ep.cislo + (ep.datum ? " · " + fmtDatum(ep.datum) : "")
       : esc(s.reditel) + (maReportaz(s) && s.reportaz.datum ? " · " + fmtDatum(s.reportaz.datum) : "");
@@ -170,7 +185,8 @@
           '<p class="card-label">' + esc(krajNazev(s.kraj)) + " · " + esc(typNazev(s.typ)) + "</p>" +
           '<h3 class="card-title h-disp"><a href="' + skolaUrl(s) + '">' + esc(s.nazev) + "</a></h3>" +
           '<p class="card-meta">' + meta + "</p>" +
-          '<div class="card-play"><span class="play-dot" aria-hidden="true"></span><span class="line"></span></div>' +
+          (jenProfil ? "" :
+          '<div class="card-play"><span class="play-dot" aria-hidden="true"></span><span class="line"></span></div>') +
         "</div>" +
       "</article>"
     );
@@ -579,6 +595,12 @@
           '<span class="sp-ep-meta">Reportáž ze školy</span>' +
           '<span class="badge-soon">Připravujeme</span>' +
         "</div>";
+    const videaBox = maObsah(s) || pripravujeme(s)
+      ? epBox + repBox
+      : '<div class="sp-epizoda">' +
+          '<span class="sp-ep-meta">Video ze školy</span>' +
+          '<span class="sp-ep-nazev">Zatím tu není</span>' +
+        "</div>";
     el.innerHTML =
       '<div class="kraj-panel-head">' +
         '<div class="kp-top"><span class="eyebrow">Detail školy</span>' +
@@ -590,7 +612,7 @@
           '<span class="sp-eyebrow">' + esc(s.mesto) + (s.adresa ? ", " + esc(s.adresa) : "") + " · " + esc(typNazev(s.typ)) + "</span>" +
           '<h3 class="h-disp">' + esc(s.nazev) + "</h3>" +
           '<span class="sp-reditel">Školu vede ' + esc(s.reditel) + "</span>" +
-          epBox + repBox +
+          videaBox +
           (s.popis ? '<p class="sp-popis">' + esc(s.popis) + "</p>" : "") +
           '<div class="skola-panel-akce">' +
             '<a class="btn" href="' + skolaUrl(s) + '">Profil' + (ep ? " a epizoda" : " školy") + "</a>" +
@@ -795,8 +817,7 @@
     }
 
     function aplikuj() {
-      const vysledky = filtruj()
-  .sort((a, b) => datumObsahu(b).localeCompare(datumObsahu(a)));
+      const vysledky = filtruj().sort(poradiSkol);
       vykresliKarty(grid, vysledky);
       pocetEl.textContent = vysledky.length + " " + sklonujSkoly(vysledky.length) +
         (stav.kraj ? " · " + krajNazev(stav.kraj) : "");
@@ -875,7 +896,9 @@
         '<p class="hero-sub">' +
           (ep
             ? "Epizoda " + ep.cislo + ": „" + esc(ep.nazev) + "“. Hostem je " + tecka(esc(s.reditel))
-            : "Rozhovor s vedením školy právě připravujeme — školu vede " + tecka(esc(s.reditel))) +
+            : pripravujeme(s)
+              ? "Rozhovor s vedením školy právě připravujeme — školu vede " + tecka(esc(s.reditel))
+              : "Školu vede " + tecka(esc(s.reditel))) +
         "</p>" +
       "</div></section>";
 
@@ -926,12 +949,31 @@
 
     videa += "</div></div></section>";
 
+    // škola bez videa a bez chystaného natáčení: místo dvou prázdných přehrávačů výzva
+    if (!maObsah(s) && !pripravujeme(s)) {
+      videa =
+        '<section class="sec sec--cream"><div class="wrap">' +
+          '<div class="bez-videa">' +
+            '<p class="eyebrow">Video ze školy</p>' +
+            '<h2 class="h-disp">Tahle škola tu zatím video nemá</h2>' +
+            "<p>Rozhovor s vedením a reportáž natočenou se studenty zatím nemáme. " +
+              (s.web ? "Víc o škole najdeš na jejím webu." : "") + "</p>" +
+            '<p class="bez-videa-skoly">Jste z vedení školy? Natočíme s vámi podcast i reportáž a škola se tu objeví naplno.</p>' +
+            '<div class="bez-videa-akce">' +
+              '<a class="btn" href="pro-skoly.html#poptavka">Chci video pro naši školu</a>' +
+              (s.web ? '<a class="btn btn--ghost" href="' + esc(s.web) + '" target="_blank" rel="noopener">Web školy ↗</a>' : "") +
+            "</div>" +
+          "</div>" +
+        "</div></section>";
+    }
+
     /* o škole + fakta */
     let info = '<section class="sec sec--paper"><div class="wrap">';
     info += '<div class="grid grid--2 detail-grid">';
     info += "<div>";
     info += '<h2 class="h-disp" style="font-size:26px;margin-bottom:14px">O škole</h2>';
-    info += '<p style="font-size:14.5px;line-height:1.7;color:#3d3a33">' + esc(s.popis || "") + "</p>";
+    info += '<p style="font-size:14.5px;line-height:1.7;color:#3d3a33">' +
+      esc(s.popis || "Podrobnosti o oborech, přijímacím řízení a dnech otevřených dveří najdeš na webu školy.") + "</p>";
     info += "</div><div>";
     info += '<dl class="fact-list">';
     info += '<div class="fact"><dt>Obec</dt><dd>' + esc(s.mesto) + "</dd></div>";
@@ -953,10 +995,10 @@
     const player = videa + info;
 
     /* další školy z kraje */
-    const dalsi = SKOLY.filter((x) => x.id !== s.id && x.kraj === s.kraj).slice(0, 3);
+    const dalsi = SKOLY.filter((x) => x.id !== s.id && x.kraj === s.kraj).sort(poradiSkol).slice(0, 3);
     const vyber = dalsi.length
       ? dalsi
-      : SKOLY.filter((x) => x.id !== s.id).slice(0, 3);
+      : SKOLY.filter((x) => x.id !== s.id).sort(poradiSkol).slice(0, 3);
     let related =
       '<section class="sec sec--paper"><div class="wrap">' +
       '<div class="sec-head"><h2 class="h-disp">' +
